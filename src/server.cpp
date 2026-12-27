@@ -34,6 +34,8 @@ the Free Software Foundation; either version 2 of the License, or
 #include <QJsonDocument>
 #include <QUuid>
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -147,6 +149,8 @@ static QJsonObject StateJson()
 	QJsonObject settings;
 	for (const char *k : {"move_duration", "jog_speed", "zoom_step", "nudge_step", "camera_name", "source"})
 		settings[k] = cfg.value(k);
+	settings["scene_timing"] = cfg.value("scene_timing").toString("point");
+	settings["scene_offset_ms"] = cfg.value("scene_offset_ms").toDouble(0);
 	return QJsonObject{{"camera", CameraJson()},
 			   {"presets", presets},
 			   {"tours", tours},
@@ -521,6 +525,12 @@ static void SetupRoutes(httplib::Server &s)
 			}
 			if (b.contains("source"))
 				cfg["source"] = b.value("source").toString();
+			if (b.contains("scene_timing")) {
+				QString t = b.value("scene_timing").toString();
+				cfg["scene_timing"] = (t == "start" || t == "end") ? t : QString("point");
+			}
+			if (b.contains("scene_offset_ms"))
+				cfg["scene_offset_ms"] = std::clamp(std::round(b.value("scene_offset_ms").toDouble()), -5000.0, 5000.0);
 			if (b.contains("camera_name") && b.value("camera_name") != cfg.value("camera_name")) {
 				cfg["camera_name"] = b.value("camera_name").toString();
 				reconnect = true;

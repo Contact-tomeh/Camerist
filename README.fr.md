@@ -19,7 +19,7 @@ Camerist est un plugin OBS pensé pour la DJI Osmo Pocket 3 en mode webcam. Il m
 - Positions enregistrées, avec trajet doux ou direct, une durée de trajet propre à chaque position, recherche et réorganisation
 - Rondes : la caméra passe par les positions de ton choix, dans l'ordre voulu, avec une pause sur chacune, une fois ou en boucle
 - Un raccourci OBS par position et par ronde, plus position suivante et précédente, arrêter la ronde, remise à zéro, retourner de 180°, zoomer et dézoomer (visibles aussi dans Paramètres d'OBS, Raccourcis clavier)
-- Positions ou rondes liées aux scènes : quand OBS change de scène, la caméra va à la position choisie ou lance la ronde
+- Positions ou rondes liées aux scènes : quand OBS change de scène, la caméra va à la position choisie ou lance la ronde. Le mouvement se fait pendant que la transition couvre l'écran : au début, au point de transition (celui réglé dans un stinger, sinon à la moitié) ou à la fin, avec un décalage en millisecondes (onglet Scènes)
 - Stream Deck avec de simples adresses web
 - Tous les réglages de la source caméra au même endroit : résolution, FPS, format vidéo, espace et gamme de couleurs YUV, mémoire tampon, retournement, rotation, décodage matériel
 - Thème clair, sombre ou automatique, six couleurs d'accent

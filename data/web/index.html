@@ -74,6 +74,8 @@
   a.btn { color: var(--text); text-decoration: none; }
 
   .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .scene-timing { display: grid; grid-template-columns: minmax(0, 1fr) 110px; gap: 8px 10px; margin-bottom: 14px; }
+  .scene-timing .hint { grid-column: 1 / -1; }
   .field > span { font-size: 13px; font-weight: 500; }
   .field > small, .hint { color: var(--muted); font-size: 12.5px; line-height: 1.4; }
   select, input[type=text], input[type=password], input[type=number], input[type=search] {
@@ -515,6 +517,16 @@
 
       <div class="tab-body" data-pane="scenes" hidden>
         <p class="hint" style="margin:0 0 12px" data-t="scenes.intro"></p>
+        <div class="scene-timing">
+          <label class="field"><span data-t="scenes.timing"></span>
+            <select id="sceneTiming">
+              <option value="start" data-t="scenes.timingStart"></option>
+              <option value="point" data-t="scenes.timingPoint"></option>
+              <option value="end" data-t="scenes.timingEnd"></option>
+            </select></label>
+          <label class="field"><span data-t="scenes.offset"></span><input type="number" id="sceneOffset" min="-5000" max="5000" step="50"></label>
+          <small class="hint" id="sceneTimingHint"></small>
+        </div>
         <div id="sceneList"></div>
       </div>
 
@@ -632,7 +644,13 @@ const I18N = {
     "presets.saved": "“{n}” saved", "presets.updated": "“{n}” updated", "presets.deleted": "“{n}” deleted", "presets.copied": "Address copied, paste it into the Stream Deck",
     "hk.add": "Add a keyboard shortcut", "hk.change": "Shortcut: {k}. Click to change it", "hk.press": "Press keys…", "hk.none": "None",
     "hk.saved": "Shortcut {k} saved", "hk.cleared": "Shortcut removed", "hk.unsupported": "This key cannot be used as a shortcut",
-    "scenes.intro": "When OBS switches to a scene, the camera moves to the position or starts the tour you pick here.", "scenes.none": "Nothing",
+    "scenes.intro": "When OBS switches to a scene, the camera moves to the position or starts the tour you pick here.",
+    "scenes.timing": "When the camera moves", "scenes.timingStart": "Start of the transition", "scenes.timingPoint": "Transition point", "scenes.timingEnd": "End of the transition",
+    "scenes.offset": "Offset (ms)",
+    "scenes.timingStartHint": "The camera moves as soon as the transition starts.",
+    "scenes.timingPointHint": "The camera moves at the transition point: the one set in a stinger, otherwise halfway through the transition.",
+    "scenes.timingEndHint": "The camera moves once the transition is over, so the move is seen on screen.",
+    "scenes.offsetHint": "A negative offset moves earlier, a positive one later.", "scenes.offsetHintEnd": "A positive offset moves later.", "scenes.none": "Nothing",
     "scenes.empty": "No scenes found in OBS.", "scenes.saved": "{s}: {p}", "scenes.cleared": "{s}: no position",
     "video.reload": "Reload from OBS", "video.source": "Source: {s}", "video.hint": "Each change applies right away. The camera may cut out for a second in OBS.",
     "video.unavailable": "Video settings unavailable", "video.reloaded": "Settings reloaded from OBS", "video.on": "{l}: on", "video.off": "{l}: off",
@@ -698,7 +716,13 @@ const I18N = {
     "presets.saved": "« {n} » enregistrée", "presets.updated": "« {n} » mise à jour", "presets.deleted": "« {n} » supprimée", "presets.copied": "Adresse copiée, colle-la dans le Stream Deck",
     "hk.add": "Ajouter un raccourci clavier", "hk.change": "Raccourci : {k}. Clique pour le changer", "hk.press": "Appuie sur les touches…", "hk.none": "Aucun",
     "hk.saved": "Raccourci {k} enregistré", "hk.cleared": "Raccourci effacé", "hk.unsupported": "Cette touche ne peut pas servir de raccourci",
-    "scenes.intro": "Quand OBS passe sur une scène, la caméra va à la position ou lance la ronde choisie ici.", "scenes.none": "Rien",
+    "scenes.intro": "Quand OBS passe sur une scène, la caméra va à la position ou lance la ronde choisie ici.",
+    "scenes.timing": "Moment du mouvement", "scenes.timingStart": "Début de transition", "scenes.timingPoint": "Point de transition", "scenes.timingEnd": "Fin de transition",
+    "scenes.offset": "Décalage (ms)",
+    "scenes.timingStartHint": "La caméra bouge dès que la transition commence.",
+    "scenes.timingPointHint": "La caméra bouge au point de transition : celui réglé dans un stinger, sinon à la moitié de la transition.",
+    "scenes.timingEndHint": "La caméra bouge une fois la transition finie, donc le mouvement se voit à l'écran.",
+    "scenes.offsetHint": "Un décalage négatif fait bouger plus tôt, un positif plus tard.", "scenes.offsetHintEnd": "Un décalage positif fait bouger plus tard.", "scenes.none": "Rien",
     "scenes.empty": "Aucune scène trouvée dans OBS.", "scenes.saved": "{s} : {p}", "scenes.cleared": "{s} : aucune position",
     "video.reload": "Relire depuis OBS", "video.source": "Source : {s}", "video.hint": "Chaque changement est appliqué tout de suite. La caméra peut couper une seconde dans OBS.",
     "video.unavailable": "Réglages vidéo indisponibles", "video.reloaded": "Réglages relus depuis OBS", "video.on": "{l} : activé", "video.off": "{l} : désactivé",
@@ -1113,7 +1137,23 @@ function captureHotkey(el, target, after) {
 }
 
 // ---------- scènes liées ----------
+function fillSceneTiming() {
+  const s = state.settings || {};
+  $("#sceneTiming").value = s.scene_timing || "point";
+  if (document.activeElement !== $("#sceneOffset")) $("#sceneOffset").value = s.scene_offset_ms ?? 0;
+  const key = { start: "scenes.timingStartHint", point: "scenes.timingPointHint", end: "scenes.timingEndHint" }[$("#sceneTiming").value];
+  $("#sceneTimingHint").textContent = `${t(key)} ${t($("#sceneTiming").value === "end" ? "scenes.offsetHintEnd" : "scenes.offsetHint")}`;
+}
+async function saveSceneTiming() {
+  const body = { scene_timing: $("#sceneTiming").value, scene_offset_ms: Math.round(+$("#sceneOffset").value || 0) };
+  await api("/api/settings", { body });
+  state.settings = { ...state.settings, ...body };
+  fillSceneTiming();
+}
+$("#sceneTiming").onchange = safe(saveSceneTiming);
+$("#sceneOffset").onchange = safe(saveSceneTiming);
 async function loadScenes() {
+  fillSceneTiming();
   const box = $("#sceneList");
   try {
     const r = await api("/api/scenes");

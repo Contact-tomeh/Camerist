@@ -32,9 +32,14 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QWidget>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstring>
 #include <map>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
@@ -394,6 +399,202 @@ static void CreateDock()
 /* ---------------------------------------------------------------------- */
 /* Évènements d'OBS                                                        */
 /* ---------------------------------------------------------------------- */
+/* Positions liées aux scènes.
+   Le mouvement part pendant la transition (signal source_transition_start
+   de libobs, pour la transition du programme) au lieu d'attendre la fin de
+   la transition (SCENE_CHANGED). Réglage « scene_timing » :
+     start : dès le début de la transition
+     point : au point de transition (stinger : son réglage ; fondu vers une
+             couleur : son point de bascule ; autres : moitié de la durée)
+     end   : à la fin de la transition (ancien comportement)
+   plus un décalage « scene_offset_ms » (peut être négatif).
+   SCENE_CHANGED sert de repli (coupure sans transition, chargement d'une
+   collection) et ne relance pas une scène déjà traitée au début de la
+   transition. Le signal global couvre aussi les changements de transition,
+   les transitions propres à une scène et le mode Studio, sans reconnexion. */
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+std::mutex sceneMutex;
+std::condition_variable sceneWake;
+std::thread sceneWorker;
+bool sceneQuit = false;
+bool scenePending = false;
+std::string sceneTarget;
+Clock::time_point sceneDue;
+std::map<std::string, Clock::time_point> sceneHandled; // scènes déjà traitées au début d'une transition
+bool sceneSignalConnected = false;
+
+std::string SceneTiming()
+{
+	std::string t = app().store.Get().value("scene_timing").toString("point").toStdString();
+	return (t == "start" || t == "end") ? t : "point";
+}
+
+long long SceneOffsetMs()
+{
+	return (long long)app().store.Get().value("scene_offset_ms").toDouble(0);
+}
+
+void ApplySceneTarget(const std::string &target)
+{
+	/* une scène peut lancer une position ou une ronde ("tour:<id>") */
+	RunSafe([&]() {
+		if (target.rfind("tour:", 0) == 0) {
+			TourStart(target.substr(5));
+		} else {
+			TourStop();
+			GoPreset(target);
+		}
+	});
+}
+
+void SceneLoop()
+{
+	std::unique_lock<std::mutex> lock(sceneMutex);
+	while (!sceneQuit) {
+		if (!scenePending) {
+			sceneWake.wait(lock);
+			continue;
+		}
+		if (Clock::now() < sceneDue) {
+			sceneWake.wait_until(lock, sceneDue);
+			continue;
+		}
+		std::string target = sceneTarget;
+		scenePending = false;
+		lock.unlock();
+		ApplySceneTarget(target);
+		lock.lock();
+	}
+}
+
+/* Une seule action en attente : un nouveau changement de scène remplace le précédent. */
+void ScheduleScene(const std::string &target, long long delayMs)
+{
+	{
+		std::lock_guard<std::mutex> lock(sceneMutex);
+		sceneTarget = target;
+		sceneDue = Clock::now() + std::chrono::milliseconds(std::max(0LL, delayMs));
+		scenePending = true;
+	}
+	sceneWake.notify_all();
+}
+
+/* Délai entre le début de la transition et son point de transition, en ms. */
+long long TransitionDurationMs(obs_source_t *transition, obs_source_t *scene)
+{
+	/* transition propre à la scène (« Remplacer la transition ») : sa durée est enregistrée dans la scène */
+	obs_data_t *priv = obs_source_get_private_settings(scene);
+	const char *over = obs_data_get_string(priv, "transition");
+	long long duration = -1;
+	if (over && *over && strcmp(over, obs_source_get_name(transition)) == 0) {
+		obs_data_set_default_int(priv, "transition_duration", 300);
+		duration = obs_data_get_int(priv, "transition_duration");
+	}
+	obs_data_release(priv);
+	return duration >= 0 ? duration : obs_frontend_get_transition_duration();
+}
+
+long long TransitionPointMs(obs_source_t *transition, obs_source_t *scene)
+{
+	const char *id = obs_source_get_unversioned_id(transition);
+	if (!id || strcmp(id, "cut_transition") == 0)
+		return 0;
+	long long duration = TransitionDurationMs(transition, scene);
+	long long ms = duration / 2;
+	obs_data_t *settings = obs_source_get_settings(transition);
+	if (strcmp(id, "obs_stinger_transition") == 0) {
+		long long point = obs_data_get_int(settings, "transition_point");
+		if (obs_data_get_int(settings, "tp_type") == 1) { // point exprimé en images
+			obs_video_info ovi;
+			ms = (obs_get_video_info(&ovi) && ovi.fps_num)
+				     ? point * 1000 * (long long)ovi.fps_den / (long long)ovi.fps_num
+				     : 0;
+		} else {
+			ms = point;
+		}
+	} else if (strcmp(id, "fade_to_color_transition") == 0) {
+		ms = duration * obs_data_get_int(settings, "switch_point") / 100;
+	}
+	obs_data_release(settings);
+	return std::max(0LL, ms);
+}
+
+void OnTransitionStart(void *, calldata_t *cd)
+{
+	obs_source_t *transition = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
+	if (!transition)
+		return;
+	/* seulement la transition du programme (pas l'aperçu du mode Studio ni une transition imbriquée) */
+	obs_source_t *program = obs_get_output_source(0);
+	bool isProgram = program == transition;
+	obs_source_release(program);
+	if (!isProgram)
+		return;
+
+	std::string timing = SceneTiming();
+	if (timing == "end")
+		return;
+
+	obs_source_t *dest = obs_transition_get_source(transition, OBS_TRANSITION_SOURCE_B);
+	if (!dest)
+		return;
+	std::string scene = obs_source_get_name(dest);
+
+	std::string target = app().store.PresetForScene(scene);
+	{
+		std::lock_guard<std::mutex> lock(sceneMutex);
+		if (!target.empty())
+			sceneHandled[scene] = Clock::now();
+		else
+			scenePending = false; // scène sans position : on oublie un mouvement encore en attente
+	}
+	long long delay = target.empty() ? 0 : (timing == "start" ? 0 : TransitionPointMs(transition, dest)) + SceneOffsetMs();
+	obs_source_release(dest);
+	if (!target.empty())
+		ScheduleScene(target, delay);
+}
+
+void ConnectSceneSignal()
+{
+	if (sceneSignalConnected)
+		return;
+	signal_handler_connect(obs_get_signal_handler(), "source_transition_start", OnTransitionStart, nullptr);
+	sceneSignalConnected = true;
+}
+
+void DisconnectSceneSignal()
+{
+	if (!sceneSignalConnected)
+		return;
+	signal_handler_disconnect(obs_get_signal_handler(), "source_transition_start", OnTransitionStart, nullptr);
+	sceneSignalConnected = false;
+}
+
+void StartSceneSync()
+{
+	sceneQuit = false;
+	sceneWorker = std::thread(SceneLoop);
+	ConnectSceneSignal();
+}
+
+void StopSceneSync()
+{
+	DisconnectSceneSignal();
+	{
+		std::lock_guard<std::mutex> lock(sceneMutex);
+		sceneQuit = true;
+		scenePending = false;
+	}
+	sceneWake.notify_all();
+	if (sceneWorker.joinable())
+		sceneWorker.join();
+}
+
+} // namespace
+
 static void OnSceneChanged()
 {
 	obs_source_t *scene = obs_frontend_get_current_scene();
@@ -401,20 +602,21 @@ static void OnSceneChanged()
 		return;
 	std::string name = obs_source_get_name(scene);
 	obs_source_release(scene);
+	{
+		/* déjà lancé au début de la transition : on ne relance pas */
+		std::lock_guard<std::mutex> lock(sceneMutex);
+		auto it = sceneHandled.find(name);
+		bool handled = it != sceneHandled.end() && Clock::now() - it->second < std::chrono::seconds(30);
+		for (auto i = sceneHandled.begin(); i != sceneHandled.end();)
+			i = (i->first == name || Clock::now() - i->second > std::chrono::seconds(30)) ? sceneHandled.erase(i)
+												 : std::next(i);
+		if (handled)
+			return;
+	}
 	std::string target = app().store.PresetForScene(name);
 	if (target.empty())
 		return;
-	/* une scène peut lancer une position ou une ronde ("tour:<id>") */
-	std::thread([target]() {
-		RunSafe([&]() {
-			if (target.rfind("tour:", 0) == 0) {
-				TourStart(target.substr(5));
-			} else {
-				TourStop();
-				GoPreset(target);
-			}
-		});
-	}).detach();
+	ScheduleScene(target, SceneTiming() == "end" ? SceneOffsetMs() : 0);
 }
 
 static void OnFrontendEvent(enum obs_frontend_event event, void *)
@@ -427,6 +629,7 @@ static void OnFrontendEvent(enum obs_frontend_event event, void *)
 		OnSceneChanged();
 		break;
 	case OBS_FRONTEND_EVENT_EXIT:
+		DisconnectSceneSignal();
 		SaveHotkeys();
 		break;
 	default:
@@ -462,6 +665,7 @@ bool obs_module_load(void)
 	RegisterFixedHotkeys();
 	SyncPresetHotkeys();
 	obs_frontend_add_event_callback(OnFrontendEvent, nullptr);
+	StartSceneSync();
 
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	return true;
@@ -470,6 +674,7 @@ bool obs_module_load(void)
 void obs_module_unload(void)
 {
 	obs_frontend_remove_event_callback(OnFrontendEvent, nullptr);
+	StopSceneSync();
 	StopServer();
 	TourStop();
 	app().cam.Stop();

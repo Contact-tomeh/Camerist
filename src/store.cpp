@@ -27,6 +27,8 @@ static QJsonObject Defaults()
 		{"presets", QJsonArray()},
 		{"tours", QJsonArray()},
 		{"scenes", QJsonObject()},
+		{"scene_timing", "point"},
+		{"scene_offset_ms", 0},
 		{"ui", QJsonObject{{"theme", "auto"}, {"accent", "bleu"}}},
 	};
 }
