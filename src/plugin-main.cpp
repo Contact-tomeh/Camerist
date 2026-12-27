@@ -40,6 +40,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
@@ -400,8 +401,8 @@ static void CreateDock()
 /* Évènements d'OBS                                                        */
 /* ---------------------------------------------------------------------- */
 /* Positions liées aux scènes.
-   Le mouvement part pendant la transition (signal source_transition_start
-   de libobs, pour la transition du programme) au lieu d'attendre la fin de
+   Le mouvement part pendant la transition (signal transition_start de la
+   transition du programme) au lieu d'attendre la fin de
    la transition (SCENE_CHANGED). Réglage « scene_timing » :
      start : dès le début de la transition
      point : au point de transition (stinger : son réglage ; fondu vers une
@@ -410,8 +411,7 @@ static void CreateDock()
    plus un décalage « scene_offset_ms » (peut être négatif).
    SCENE_CHANGED sert de repli (coupure sans transition, chargement d'une
    collection) et ne relance pas une scène déjà traitée au début de la
-   transition. Le signal global couvre aussi les changements de transition,
-   les transitions propres à une scène et le mode Studio, sans reconnexion. */
+   transition. */
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -424,7 +424,8 @@ bool scenePending = false;
 std::string sceneTarget;
 Clock::time_point sceneDue;
 std::map<std::string, Clock::time_point> sceneHandled; // scènes déjà traitées au début d'une transition
-bool sceneSignalConnected = false;
+std::mutex transitionsMutex;
+std::vector<obs_weak_source_t *> connectedTransitions; // transitions dont on écoute transition_start
 
 std::string SceneTiming()
 {
@@ -557,32 +558,62 @@ void OnTransitionStart(void *, calldata_t *cd)
 		ScheduleScene(target, delay);
 }
 
-void ConnectSceneSignal()
+/* Les transitions d'OBS sont des sources privées : leurs signaux ne passent
+   pas par le gestionnaire global de libobs. On se branche donc sur chaque
+   transition de la liste (dont celles utilisées comme transition propre à une
+   scène), et on refait les branchements quand la liste ou la collection change. */
+void DisconnectTransitions()
 {
-	if (sceneSignalConnected)
-		return;
-	signal_handler_connect(obs_get_signal_handler(), "source_transition_start", OnTransitionStart, nullptr);
-	sceneSignalConnected = true;
+	std::lock_guard<std::mutex> lock(transitionsMutex);
+	for (obs_weak_source_t *weak : connectedTransitions) {
+		obs_source_t *tr = obs_weak_source_get_source(weak);
+		if (tr) {
+			signal_handler_disconnect(obs_source_get_signal_handler(tr), "transition_start",
+						  OnTransitionStart, nullptr);
+			obs_source_release(tr);
+		}
+		obs_weak_source_release(weak);
+	}
+	connectedTransitions.clear();
 }
 
-void DisconnectSceneSignal()
+void ConnectTransitions()
 {
-	if (!sceneSignalConnected)
-		return;
-	signal_handler_disconnect(obs_get_signal_handler(), "source_transition_start", OnTransitionStart, nullptr);
-	sceneSignalConnected = false;
+	DisconnectTransitions();
+	std::vector<obs_source_t *> all;
+	obs_frontend_source_list list = {};
+	obs_frontend_get_transitions(&list);
+	for (size_t i = 0; i < list.sources.num; i++)
+		all.push_back(obs_source_get_ref(list.sources.array[i]));
+	obs_frontend_source_list_free(&list);
+	obs_source_t *current = obs_frontend_get_current_transition();
+	if (current) {
+		if (std::find(all.begin(), all.end(), current) == all.end())
+			all.push_back(current);
+		else
+			obs_source_release(current);
+	}
+
+	std::lock_guard<std::mutex> lock(transitionsMutex);
+	for (obs_source_t *tr : all) {
+		if (!tr)
+			continue;
+		signal_handler_connect(obs_source_get_signal_handler(tr), "transition_start", OnTransitionStart, nullptr);
+		connectedTransitions.push_back(obs_source_get_weak_source(tr));
+		obs_source_release(tr);
+	}
+	obs_log(LOG_INFO, "listening to %zu scene transitions", connectedTransitions.size());
 }
 
 void StartSceneSync()
 {
 	sceneQuit = false;
 	sceneWorker = std::thread(SceneLoop);
-	ConnectSceneSignal();
 }
 
 void StopSceneSync()
 {
-	DisconnectSceneSignal();
+	DisconnectTransitions();
 	{
 		std::lock_guard<std::mutex> lock(sceneMutex);
 		sceneQuit = true;
@@ -624,12 +655,21 @@ static void OnFrontendEvent(enum obs_frontend_event event, void *)
 	switch (event) {
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
 		CreateDock();
+		ConnectTransitions();
+		break;
+	case OBS_FRONTEND_EVENT_TRANSITION_CHANGED:
+	case OBS_FRONTEND_EVENT_TRANSITION_LIST_CHANGED:
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
+		ConnectTransitions();
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
+		DisconnectTransitions();
 		break;
 	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
 		OnSceneChanged();
 		break;
 	case OBS_FRONTEND_EVENT_EXIT:
-		DisconnectSceneSignal();
+		DisconnectTransitions();
 		SaveHotkeys();
 		break;
 	default:
