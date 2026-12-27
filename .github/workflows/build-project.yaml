@@ -75,6 +75,8 @@ jobs:
     name: Build for macOS 🍏
     runs-on: macos-15
     needs: check-event
+    # Releases only ship Windows files: on a tag, skip macOS so a slow macOS queue never holds the release back
+    if: github.ref_type != 'tag'
     defaults:
       run:
         shell: zsh --no-rcs --errexit --pipefail {0}
